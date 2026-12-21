@@ -173,6 +173,10 @@ def main():
         rows = source if args.pages else [
             row for row in source if str(today.year) <= row[0] <= today.strftime("%Y/%m/%d")
         ]
+        # Keep unpublished dates out of the BOT month-end lookup.
+        today_key = today.strftime("%Y/%m/%d")
+        latest = next((item for item in source if item[0] <= today_key), None)
+        add_today = today.weekday() < 5 and latest and latest[0] < today_key
         offset = source.index(rows[0]) if rows else 0
         if Path(args.output).is_file():
             book = load_workbook(args.output)
@@ -186,12 +190,16 @@ def main():
             sheet = book.active
         sheet.title = "央行匯率"
         sheet.append(["日期", "NTD/USD"])
+        if add_today:
+            sheet.append([today, float(latest[1])])
+            sheet["A2"].number_format = "yyyy/mm/dd"
+            sheet["B2"].number_format = "0.000"
         # Dates are newest first. Pair each date with the preceding trading day's rate.
         for index, (date, _) in enumerate(rows):
             previous = float(source[offset + index + 1][1]) if offset + index + 1 < len(source) else None
             sheet.append([datetime.strptime(date, "%Y/%m/%d"), previous])
-            sheet.cell(index + 2, 1).number_format = "yyyy/mm/dd"
-            sheet.cell(index + 2, 2).number_format = "0.000"
+            sheet.cell(sheet.max_row, 1).number_format = "yyyy/mm/dd"
+            sheet.cell(sheet.max_row, 2).number_format = "0.000"
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
         sheet.column_dimensions["A"].width = 16
@@ -206,6 +214,9 @@ def main():
             temp.unlink(missing_ok=True)
     except (requests.RequestException, ValueError, OSError) as error:
         parser.exit(1, f"下載或儲存失敗：{error}\n")
+    if add_today:
+        print(f"{today_key} 使用最近公布的 {latest[0]} 匯率")
+        rows = [(today_key, None)] + rows
     if rows:
         print(f"{rows[-1][0]} 至 {rows[0][0]}")
     else:
