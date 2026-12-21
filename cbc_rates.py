@@ -1,5 +1,7 @@
 ﻿"""下載央行每日美元對新臺幣匯率。"""
 import argparse
+from calendar import monthrange
+from datetime import date
 from itertools import count as page_numbers
 from datetime import timezone, timedelta
 from tempfile import NamedTemporaryFile
@@ -14,6 +16,111 @@ import requests
 from bs4 import BeautifulSoup
 
 URL = "https://www.cbc.gov.tw/tw/lp-645-1.html"
+CUSTOMS_URL = "https://portal.sw.nat.gov.tw/APGQ/GC331!downLoad?formBean.downLoadFile=CURRENT_JSON"
+HISTORY_URL = "https://portal.sw.nat.gov.tw/APGQ/GC331!query?formBean.year={}"
+
+
+def customs_history(today):
+    rates = {}
+    for year in (today.year, today.year - 1):
+        response = requests.get(HISTORY_URL.format(year), timeout=20)
+        response.raise_for_status()
+        data = response.json()
+        if data["status"] != "ok":
+            raise ValueError(f"{year} 年報關匯率查詢失敗")
+        for item in data["data"]:
+            if item["CRRN_CD"] != "USD" or int(item["YEAR"]) != year:
+                continue
+            month, part = int(item["MON"]), int(item["TEN_DAY"])
+            if part not in (1, 2, 3):
+                raise ValueError("旬別異常")
+            start = date(year, month, 10 * part - 9)
+            if start > today:
+                continue
+            end = date(year, month, 10 * part if part < 3 else monthrange(year, month)[1])
+            buy, sell = float(item["IN_RATE"]), float(item["EX_RATE"])
+            if start in rates or not 0 < buy <= sell < float("inf"):
+                raise ValueError(f"{start} 美元報關匯率異常")
+            rates[start] = (end, buy, sell)
+    expected = 36 + (today.month - 1) * 3 + min(3, (today.day - 1) // 10 + 1)
+    if len(rates) != expected:
+        raise ValueError(f"應有 {expected} 旬，取得 {len(rates)} 旬")
+    return [(day, *rates[day]) for day in sorted(rates, reverse=True)]
+
+
+def fetch_customs_usd(today):
+    response = requests.get(CUSTOMS_URL, timeout=15)
+    response.raise_for_status()
+    data = response.json()
+    start = datetime.strptime(data["start"], "%Y%m%d").date()
+    end = datetime.strptime(data["end"], "%Y%m%d").date()
+    if not start <= today <= end:
+        raise ValueError("報關匯率不在當旬")
+    usd, = [item for item in data["items"] if item["code"] == "USD"]
+    buy, sell = float(usd["buyValue"]), float(usd["sellValue"])
+    if not 0 < buy <= sell < float("inf"):
+        raise ValueError("美元報關匯率異常")
+    return start, end, buy, sell
+
+
+def update_customs_sheet(book, today):
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    title = "美元報關匯率"
+    sheet = book[title] if title in book.sheetnames else book.create_sheet(title)
+    history = []
+    try:
+        history = customs_history(today)
+    except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+        print(f"歷史報關匯率未更新：{error}")
+    try:
+        start, end, buy, sell = history[0] if history else fetch_customs_usd(today)
+        period = f"美元 USD  ｜  {start:%Y/%m/%d} 至 {end:%Y/%m/%d}"
+    except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+        print(f"當旬美元報關匯率未取得：{error}")
+        period = f"美元 USD  ｜  {today:%Y/%m/%d} 當旬資料未取得"
+        buy = sell = None
+    sheet.merge_cells("A1:B1")
+    sheet["A1"] = period
+    sheet["A1"].comment = Comment(CUSTOMS_URL, "關港貿單一窗口 GC331")
+    sheet["A2"], sheet["B2"] = "買進匯率（對台幣）", "賣出匯率（對台幣）"
+    sheet["A3"], sheet["B3"] = buy, sell
+    sheet.sheet_properties.tabColor = "087A74"
+    for col in "AB":
+        sheet.column_dimensions[col].width = 26
+        sheet[col + "3"].number_format = "0.00###"
+    for row, color in enumerate(("16405B", "087A74", "E5F4F2"), 1):
+        sheet.row_dimensions[row].height = 32
+        for cell in sheet[row][:2]:
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.fill = PatternFill("solid", fgColor=color)
+            cell.font = Font(name="Microsoft JhengHei", bold=True,
+                             size=15 if row == 3 else 11,
+                             color="16405B" if row == 3 else "FFFFFF")
+    if not history:
+        sheet["A4"] = "歷史資料未更新"
+        return
+    sheet["A4"] = None
+    if sheet.max_row >= 5:
+        sheet.delete_rows(5, sheet.max_row - 4)
+    sheet.freeze_panes = "A6"
+    sheet.column_dimensions["C"].width = sheet.column_dimensions["D"].width = 19
+    sheet.append(["適用起日", "適用迄日", "買進（台幣）", "賣出（台幣）"])
+    for cell in sheet[5]:
+        cell.fill = PatternFill("solid", fgColor="16405B")
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.alignment = Alignment(horizontal="center")
+    sheet["A5"].comment = Comment("\n".join(HISTORY_URL.format(y) for y in
+                                  (today.year, today.year - 1)), "關港貿單一窗口 GC331")
+    for index, record in enumerate(history, 6):
+        sheet.append(record)
+        for cell in sheet[index][:4]:
+            cell.number_format = "yyyy/mm/dd" if cell.column <= 2 else "0.000##"
+            cell.alignment = Alignment(horizontal="center")
+            if index % 2 == 0:
+                cell.fill = PatternFill("solid", fgColor="E5F4F2")
+    sheet.auto_filter.ref = f"A5:D{sheet.max_row}"
 
 
 def fetch_rates(pages=None, year=None):
@@ -205,6 +312,7 @@ def main():
         sheet.column_dimensions["A"].width = 16
         sheet.column_dimensions["B"].width = 15
         ensure_bot_sheet(book, today, rows, args.pages is None)
+        update_customs_sheet(book, today)
         with NamedTemporaryFile(dir=Path(args.output).parent, suffix=".xlsx", delete=False) as tmp:
             temp = Path(tmp.name)
         try:
