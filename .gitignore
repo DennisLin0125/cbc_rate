@@ -1,0 +1,8 @@
+# 虛擬環境與打包暫存
+.buildenv/
+build/
+dist/
+
+# Python 快取
+__pycache__/
+*.pyc
