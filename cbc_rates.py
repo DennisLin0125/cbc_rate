@@ -131,7 +131,11 @@ def fetch_rates(pages=None, year=None):
         for page in page_numbers(1):
             if page > 1:
                 time.sleep(1)
-            response = session.get(url, timeout=20)
+            try:
+                response = session.get(url, timeout=(8, 20))
+            except (requests.Timeout, requests.ConnectionError):
+                time.sleep(1)
+                response = session.get(url, timeout=(8, 30))
             response.raise_for_status()
             soup = BeautifulSoup(response.content, "html.parser")
             table = soup.select_one("table.rwd-table")
@@ -183,11 +187,47 @@ def taipei_today():
     return datetime.now(timezone(timedelta(hours=8))).date()
 
 
+def bot_browser_html(url):
+    try:
+        from playwright.sync_api import sync_playwright, Error
+    except ImportError as error:
+        raise ValueError("缺少 Playwright") from error
+    try:
+        with sync_playwright() as driver:
+            browser = driver.chromium.launch(channel="msedge", headless=False)
+            try:
+                page = browser.new_page(locale="zh-TW")
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page.locator("tbody tr").filter(has_text="USD").first.wait_for(
+                    state="attached", timeout=45000)
+                return page.content()
+            finally:
+                browser.close()
+    except (Error, OSError) as error:
+        raise ValueError("Edge 未能載入臺銀牌告") from error
+
+
 def fetch_bot(day):
     url = "https://rate.bot.com.tw/xrt/all/" + day.replace("/", "-")
-    response = requests.get(url, timeout=12)
-    response.raise_for_status()
-    soup = BeautifulSoup(response.content, "html.parser")
+    local = Path("bot-" + day.replace("/", "-") + ".html")
+    if local.is_file():
+        content = local.read_bytes()
+        url += f"（本機檔案 {local.name}）"
+    else:
+        try:
+            response = requests.get(url, timeout=12)
+            response.raise_for_status()
+            return parse_bot(response.content, day, url)
+        except (requests.RequestException, ValueError):
+            try:
+                content = bot_browser_html(url)
+            except ValueError as error:
+                raise ValueError(f"{error}，請將 {url} 另存為 {local.name} 後重試") from error
+    return parse_bot(content, day, url)
+
+
+def parse_bot(content, day, url):
+    soup = BeautifulSoup(content, "html.parser")
     if day not in soup.get_text() and day.replace("/", "-") not in soup.get_text():
         raise ValueError("臺銀未回傳指定日期")
     quotes = {}
@@ -196,7 +236,8 @@ def fetch_bot(day):
         if len(cells) < 5:
             continue
         code = re.search(r"\b(USD|HKD|CNY)\b", cells[0])
-        if code and all(re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", v) for v in cells[3:5]):
+        if (code and all(re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", v) for v in cells[3:5])
+                and 0 < float(cells[3]) <= float(cells[4]) < float("inf")):
             quotes[code[1]] = (*cells[3:5], url)
     if len(quotes) != 3:
         raise ValueError("臺銀即期報價不完整")
@@ -223,17 +264,21 @@ def ensure_bot_sheet(book, today, rows, annual):
     if annual:
         for day, _ in rows:
             ends.setdefault(int(day[5:7]), day)
-    for cell in sheet[1]:
-        pass
+    last = date(year, today.month, monthrange(year, today.month)[1])
+    while last.weekday() >= 5:
+        last -= timedelta(days=1)
+    if annual and today >= last:
+        ends[today.month] = last.strftime("%Y/%m/%d")
     sheet["A1"], sheet["B1"], sheet["C1"], sheet["D1"] = "月底牌告日", "美金 (USD)", "港幣 (HKD)", "人民幣 (CNY)"
     missing = []
     for month in range(1, 13):
         row = month + 1
         cell = sheet.cell(row, 1)
-        if isinstance(cell.value, datetime) and cell.value.month == month and all(
-                sheet.cell(row, col).value is not None for col in range(2, 5)):
+        filled = isinstance(cell.value, datetime) and cell.value.month == month and all(
+                sheet.cell(row, col).value is not None for col in range(2, 5))
+        if filled and not (annual and month == today.month and today >= last):
             continue
-        if month >= today.month:
+        if month > today.month or (month == today.month and (today < last or not annual)):
             cell.value = f"{year}/{month:02d}（待公布）"
             continue
         item = history.get(month)
@@ -241,9 +286,12 @@ def ensure_bot_sheet(book, today, rows, annual):
             try:
                 time.sleep(0.5)
                 item = fetch_bot(ends[month])
-            except (requests.RequestException, ValueError):
-                pass
+            except (requests.RequestException, ValueError, OSError) as error:
+                print(f"臺銀 {ends[month]}：{error}")
         if not item:
+            if filled:
+                print(f"臺銀 {month} 月未更新，保留原值")
+                continue
             cell.value = f"{year}/{month:02d}（待補）"
             missing.append(str(month))
             continue
@@ -265,6 +313,46 @@ def ensure_bot_sheet(book, today, rows, annual):
     return sheet
 
 
+def update_cbc_sheet(book, today, pages):
+    source = fetch_rates(pages, today.year)
+    rows = source if pages else [
+        row for row in source if str(today.year) <= row[0] <= today.strftime("%Y/%m/%d")
+    ]
+    # Keep unpublished dates out of the BOT month-end lookup.
+    today_key = today.strftime("%Y/%m/%d")
+    latest = next((item for item in source if item[0] <= today_key), None)
+    add_today = today.weekday() < 5 and latest and latest[0] < today_key
+    offset = source.index(rows[0]) if rows else 0
+    if "央行匯率" in book.sheetnames:
+        sheet = book["央行匯率"]
+        sheet.delete_rows(1, sheet.max_row)
+    else:
+        sheet = book.create_sheet("央行匯率", 0)
+    sheet.append(["日期", "NTD/USD"])
+    if add_today:
+        sheet.append([today, float(latest[1])])
+        sheet["A2"].number_format = "yyyy/mm/dd"
+        sheet["B2"].number_format = "0.000"
+    # Dates are newest first. Pair each date with the preceding trading day's rate.
+    for index, (date, _) in enumerate(rows):
+        previous = float(source[offset + index + 1][1]) if offset + index + 1 < len(source) else None
+        sheet.append([datetime.strptime(date, "%Y/%m/%d"), previous])
+        sheet.cell(sheet.max_row, 1).number_format = "yyyy/mm/dd"
+        sheet.cell(sheet.max_row, 2).number_format = "0.000"
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.column_dimensions["A"].width = 16
+    sheet.column_dimensions["B"].width = 15
+    if add_today:
+        print(f"{today_key} 使用最近公布的 {latest[0]} 匯率")
+        rows = [(today_key, None)] + rows
+    if rows:
+        print(f"{rows[-1][0]} 至 {rows[0][0]}")
+    else:
+        print(f"{today.year} 年尚無央行牌告")
+    return rows[1:] if add_today else rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pages", type=int, default=None, help="最多抓取頁數，預設抓取當年度")
@@ -276,41 +364,19 @@ def main():
         parser.error("輸出檔名須以 .xlsx 結尾")
     try:
         today = taipei_today()
-        source = fetch_rates(args.pages, today.year)
-        rows = source if args.pages else [
-            row for row in source if str(today.year) <= row[0] <= today.strftime("%Y/%m/%d")
-        ]
-        # Keep unpublished dates out of the BOT month-end lookup.
-        today_key = today.strftime("%Y/%m/%d")
-        latest = next((item for item in source if item[0] <= today_key), None)
-        add_today = today.weekday() < 5 and latest and latest[0] < today_key
-        offset = source.index(rows[0]) if rows else 0
         if Path(args.output).is_file():
             book = load_workbook(args.output)
-            if "央行匯率" in book.sheetnames:
-                sheet = book["央行匯率"]
-                sheet.delete_rows(1, sheet.max_row)
-            else:
-                sheet = book.create_sheet("央行匯率", 0)
         else:
             book = Workbook()
-            sheet = book.active
-        sheet.title = "央行匯率"
-        sheet.append(["日期", "NTD/USD"])
-        if add_today:
-            sheet.append([today, float(latest[1])])
-            sheet["A2"].number_format = "yyyy/mm/dd"
-            sheet["B2"].number_format = "0.000"
-        # Dates are newest first. Pair each date with the preceding trading day's rate.
-        for index, (date, _) in enumerate(rows):
-            previous = float(source[offset + index + 1][1]) if offset + index + 1 < len(source) else None
-            sheet.append([datetime.strptime(date, "%Y/%m/%d"), previous])
-            sheet.cell(sheet.max_row, 1).number_format = "yyyy/mm/dd"
-            sheet.cell(sheet.max_row, 2).number_format = "0.000"
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = sheet.dimensions
-        sheet.column_dimensions["A"].width = 16
-        sheet.column_dimensions["B"].width = 15
+            book.active.title = "央行匯率"
+        try:
+            rows = update_cbc_sheet(book, today, args.pages)
+        except (requests.RequestException, ValueError) as error:
+            reason = "連線逾時" if isinstance(error, requests.Timeout) else str(error)
+            print(f"央行匯率未更新（{reason}），請稍後重試。")
+            rows = []
+            if "央行匯率" in book.sheetnames and book["央行匯率"]["A1"].value is None:
+                book["央行匯率"]["A1"] = "央行資料尚未取得"
         ensure_bot_sheet(book, today, rows, args.pages is None)
         update_customs_sheet(book, today)
         with NamedTemporaryFile(dir=Path(args.output).parent, suffix=".xlsx", delete=False) as tmp:
@@ -322,14 +388,7 @@ def main():
             temp.unlink(missing_ok=True)
     except (requests.RequestException, ValueError, OSError) as error:
         parser.exit(1, f"下載或儲存失敗：{error}\n")
-    if add_today:
-        print(f"{today_key} 使用最近公布的 {latest[0]} 匯率")
-        rows = [(today_key, None)] + rows
-    if rows:
-        print(f"{rows[-1][0]} 至 {rows[0][0]}")
-    else:
-        print(f"{today.year} 年尚無央行牌告")
-    print(f"已儲存 {len(rows)} 筆至 {args.output}")
+    print(f"已儲存至 {args.output}")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+from PyInstaller.utils.hooks import collect_data_files
+
 a = Analysis(
     ['launcher.py'],
     pathex=['.'],
     binaries=[],
-    datas=[],
+    datas=collect_data_files('playwright', includes=['driver/**']),
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
